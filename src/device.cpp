@@ -1,5 +1,5 @@
 // device.cpp
-#include "common.h"
+#include "mouse.h"
 
 namespace
 {
@@ -63,7 +63,8 @@ LogLevel Changed(std::atomic<HRESULT>& last, HRESULT hr)
 class DirectInputDevice8 final : public IDirectInputDevice8A, public IDirectInputDevice8W, public Wrapper
 {
 public:
-    DirectInputDevice8(IUnknown* identity, const GUID* instance) : Wrapper(identity), m_name(KindOf(instance))
+    DirectInputDevice8(IUnknown* identity, const GUID* instance, bool rawMouse)
+        : Wrapper(identity), m_name(KindOf(instance)), m_mouse(rawMouse ? new (std::nothrow) MouseEmulation() : nullptr)
     {
     }
 
@@ -101,55 +102,85 @@ public:
     STDMETHODIMP SetProperty(REFGUID prop, LPCDIPROPHEADER header) override
     {
         DWORD value = header && header->dwSize >= sizeof(DIPROPDWORD) ? ((const DIPROPDWORD*)header)->dwData : 0;
-        return LogCall(LogLevel::Info, Any()->SetProperty(prop, header),
-                       "%s(%p)::SetProperty(%s, how %lu obj %lu, dword %lu)", m_name, Id(), PropName(prop),
-                       header ? header->dwHow : 0, header ? header->dwObj : 0, value);
+        bool buffer = &prop == &DIPROP_BUFFERSIZE, axisMode = &prop == &DIPROP_AXISMODE;
+        HRESULT hr;
+        if (m_mouse && (buffer || axisMode) && m_mouse->Acquired())
+            hr = DIERR_ACQUIRED;
+        else
+        {
+            hr = Any()->SetProperty(prop, header);
+            if (SUCCEEDED(hr) && m_mouse && buffer)
+                m_mouse->SetBufferSize(value);
+            if (SUCCEEDED(hr) && m_mouse && axisMode)
+                m_mouse->SetAxisMode(value);
+        }
+        return LogCall(LogLevel::Info, hr, "%s(%p)::SetProperty(%s, how %lu obj %lu, dword %lu)", m_name, Id(),
+                       PropName(prop), header ? header->dwHow : 0, header ? header->dwObj : 0, value);
     }
 
     STDMETHODIMP Acquire() override
     {
-        HRESULT hr = Any()->Acquire();
+        HRESULT hr = m_mouse ? m_mouse->Acquire() : Any()->Acquire();
         return LogCall(Changed(m_lastAcquire, hr), hr, "%s(%p)::Acquire", m_name, Id());
     }
 
     STDMETHODIMP Unacquire() override
     {
-        HRESULT hr = Any()->Unacquire();
+        HRESULT hr = m_mouse ? m_mouse->Unacquire() : Any()->Unacquire();
         return LogCall(Changed(m_lastUnacquire, hr), hr, "%s(%p)::Unacquire", m_name, Id());
     }
 
     STDMETHODIMP GetDeviceState(DWORD size, LPVOID data) override
     {
-        HRESULT hr = Any()->GetDeviceState(size, data);
+        HRESULT hr = m_mouse ? m_mouse->GetDeviceState(size, data) : Any()->GetDeviceState(size, data);
         return LogCall(Changed(m_lastState, hr), hr, "%s(%p)::GetDeviceState(%lu)", m_name, Id(), size);
     }
 
     STDMETHODIMP GetDeviceData(DWORD size, LPDIDEVICEOBJECTDATA data, LPDWORD count, DWORD flags) override
     {
         DWORD asked = count ? *count : 0;
-        HRESULT hr = Any()->GetDeviceData(size, data, count, flags);
+        HRESULT hr =
+            m_mouse ? m_mouse->GetDeviceData(size, data, count, flags) : Any()->GetDeviceData(size, data, count, flags);
         return LogCall(Changed(m_lastData, hr), hr, "%s(%p)::GetDeviceData(%lu, %lu of %lu, 0x%lX)", m_name, Id(), size,
                        count ? *count : 0, asked, flags);
     }
 
     STDMETHODIMP SetDataFormat(LPCDIDATAFORMAT format) override
     {
-        return LogCall(LogLevel::Info, Any()->SetDataFormat(format),
-                       "%s(%p)::SetDataFormat(%s: size %lu, objects %lu, flags 0x%lX)", m_name, Id(),
+        HRESULT hr;
+        if (m_mouse && m_mouse->Acquired())
+            hr = DIERR_ACQUIRED;
+        else
+        {
+            hr = Any()->SetDataFormat(format);
+            if (SUCCEEDED(hr) && m_mouse)
+                m_mouse->SetDataFormat(format, RealA());
+        }
+        return LogCall(LogLevel::Info, hr, "%s(%p)::SetDataFormat(%s: size %lu, objects %lu, flags 0x%lX)", m_name, Id(),
                        DataFormatName(format), format ? format->dwDataSize : 0, format ? format->dwNumObjs : 0,
                        format ? format->dwFlags : 0);
     }
 
     STDMETHODIMP SetEventNotification(HANDLE event) override
     {
-        return LogCall(LogLevel::Info, Any()->SetEventNotification(event), "%s(%p)::SetEventNotification(%p)", m_name,
-                       Id(), event);
+        HRESULT hr;
+        if (m_mouse && m_mouse->Acquired())
+            hr = DIERR_ACQUIRED;
+        else
+        {
+            hr = Any()->SetEventNotification(event);
+            if (SUCCEEDED(hr) && m_mouse)
+                m_mouse->SetEventNotification(event);
+        }
+        return LogCall(LogLevel::Info, hr, "%s(%p)::SetEventNotification(%p)", m_name, Id(), event);
     }
 
     STDMETHODIMP SetCooperativeLevel(HWND window, DWORD flags) override
     {
-        return LogCall(LogLevel::Info, Any()->SetCooperativeLevel(window, flags),
-                       "%s(%p)::SetCooperativeLevel(%p, %s%s%s%s%s)", m_name, Id(), window,
+        HRESULT hr = Any()->SetCooperativeLevel(window, flags);
+        if (SUCCEEDED(hr) && m_mouse)
+            m_mouse->SetCooperativeLevel(window, flags);
+        return LogCall(LogLevel::Info, hr, "%s(%p)::SetCooperativeLevel(%p, %s%s%s%s%s)", m_name, Id(), window,
                        flags & DISCL_EXCLUSIVE ? "EXCLUSIVE " : "", flags & DISCL_NONEXCLUSIVE ? "NONEXCLUSIVE " : "",
                        flags & DISCL_FOREGROUND ? "FOREGROUND " : "", flags & DISCL_BACKGROUND ? "BACKGROUND " : "",
                        flags & DISCL_NOWINKEY ? "NOWINKEY" : "");
@@ -219,7 +250,7 @@ public:
 
     STDMETHODIMP Poll() override
     {
-        HRESULT hr = Any()->Poll();
+        HRESULT hr = m_mouse ? m_mouse->Poll() : Any()->Poll();
         return LogCall(Changed(m_lastPoll, hr), hr, "%s(%p)::Poll", m_name, Id());
     }
 
@@ -351,6 +382,7 @@ public:
 private:
     ~DirectInputDevice8() override
     {
+        delete m_mouse;
         if (m_a)
             m_a->Release();
         if (m_w)
@@ -393,6 +425,8 @@ private:
     IDirectInputDevice8A* volatile m_a = nullptr;
     IDirectInputDevice8W* volatile m_w = nullptr;
     const char* const m_name;
+    // the system mouse comes from our raw input thread, the real device is never acquired
+    MouseEmulation* const m_mouse;
     static constexpr HRESULT None = 0x7FFFFFFF;
     std::atomic<HRESULT> m_lastAcquire{None}, m_lastUnacquire{None}, m_lastState{None}, m_lastData{None},
         m_lastPoll{None};
@@ -402,17 +436,18 @@ private:
 
 HRESULT WrapDevice(IUnknown* real, REFIID riid, void** out, const GUID* instance)
 {
-    return HandOut(Wrapper::For<DirectInputDevice8>(real, instance), real, riid, out);
+    bool rawMouse = instance && IsEqualGUID(*instance, GUID_SysMouse) && RawMouseStart();
+    return HandOut(Wrapper::For<DirectInputDevice8>(real, instance, rawMouse), real, riid, out);
 }
 
 IDirectInputDevice8A* WrapDeviceForCallbackA(IDirectInputDevice8A* real)
 {
-    return Wrapper::For<DirectInputDevice8>(real, (const GUID*)nullptr);
+    return Wrapper::For<DirectInputDevice8>(real, (const GUID*)nullptr, false);
 }
 
 IDirectInputDevice8W* WrapDeviceForCallbackW(IDirectInputDevice8W* real)
 {
-    DirectInputDevice8* wrapper = Wrapper::For<DirectInputDevice8>(real, (const GUID*)nullptr);
+    DirectInputDevice8* wrapper = Wrapper::For<DirectInputDevice8>(real, (const GUID*)nullptr, false);
     if (!wrapper)
         return nullptr;
     IDirectInputDevice8W* w = nullptr;

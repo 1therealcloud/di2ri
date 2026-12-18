@@ -73,6 +73,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="common.h" />
+    <ClInclude Include="mouse.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="classfactory.cpp" />
@@ -81,6 +82,8 @@
     <ClCompile Include="effect.cpp" />
     <ClCompile Include="exports.cpp" />
     <ClCompile Include="log.cpp" />
+    <ClCompile Include="mouse.cpp" />
+    <ClCompile Include="rawmouse.cpp" />
     <ClCompile Include="real.cpp" />
     <ClCompile Include="wrapper.cpp" />
   </ItemGroup>
