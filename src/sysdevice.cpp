@@ -22,6 +22,7 @@ constexpr UINT_PTR NoAppData = (UINT_PTR)-1;
 // from dinputd.h, which the sdk no longer has
 constexpr DWORD TypeMask = 0xFF;
 constexpr DWORD Optional = 0x80000000;
+constexpr ULONGLONG StatsPeriod = 5000;
 
 // what dinput lists for an enhanced pc keyboard
 const BYTE KeyboardKeys[] = {
@@ -612,6 +613,8 @@ public:
             if (event.kind != kind)
                 continue;
             any = true;
+            m_stats.events++;
+            m_stats.sinceRead++;
             if (m_keyboard)
             {
                 Button(m_index[event.key], event.down, time, event.sequence);
@@ -772,6 +775,7 @@ private:
         if (m_count == m_buffer.size())
         {
             m_overflow = true;
+            m_stats.lost++;
             return;
         }
         DIDEVICEOBJECTDATA& entry = m_buffer[(m_head + m_count) % m_buffer.size()];
@@ -781,6 +785,30 @@ private:
         entry.dwSequence = sequence;
         entry.uAppData = slot.appData;
         m_count++;
+        m_stats.fullest = m_count > m_stats.fullest ? m_count : m_stats.fullest;
+    }
+
+    // how the game keeps up with the input, logged every few seconds while it reads
+    void Read()
+    {
+        m_stats.reads++;
+        m_stats.mostPerRead = m_stats.sinceRead > m_stats.mostPerRead ? m_stats.sinceRead : m_stats.mostPerRead;
+        m_stats.sinceRead = 0;
+        if (!LogEnabled(LogLevel::Info))
+            return;
+        ULONGLONG now = GetTickCount64();
+        if (!m_stats.start)
+            m_stats.start = now;
+        ULONGLONG elapsed = now - m_stats.start;
+        if (elapsed < StatsPeriod)
+            return;
+        char buffer[96] = "";
+        if (!m_buffer.empty())
+            sprintf_s(buffer, ", buffer up to %zu of %zu, %lu lost", m_stats.fullest, m_buffer.size(), m_stats.lost);
+        Log(LogLevel::Info, "%s(%p): %llu reads/s, %llu events/s, up to %lu in one read%s", m_name, this,
+            m_stats.reads * 1000ull / elapsed, m_stats.events * 1000ull / elapsed, m_stats.mostPerRead, buffer);
+        m_stats = {};
+        m_stats.start = now;
     }
 
     HRESULT Find(DWORD obj, DWORD how, int* index) const
@@ -994,6 +1022,7 @@ private:
             slot.delta = 0;
             slot.pressed = false;
         }
+        Read();
         return DI_OK;
     }
 
@@ -1023,6 +1052,7 @@ private:
             m_head = (m_head + n) % m_buffer.size();
             m_count -= n;
             m_overflow = false;
+            Read();
         }
         *count = (DWORD)n;
         return hr;
@@ -1521,6 +1551,12 @@ private:
     size_t m_head = 0;
     size_t m_count = 0;
     bool m_overflow = false;
+    struct
+    {
+        ULONGLONG start;
+        DWORD reads, events, sinceRead, mostPerRead, lost;
+        size_t fullest;
+    } m_stats{};
 
     IDirectInputDevice8W* volatile m_realW = nullptr;
     IDirectInputDevice8A* volatile m_realA = nullptr;

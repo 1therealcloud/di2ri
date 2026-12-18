@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static LogLevel s_level = LogLevel::Info;
+static LogLevel s_level = LogLevel::Off;
 static CRITICAL_SECTION s_lock;
 static HANDLE s_file = INVALID_HANDLE_VALUE;
 static bool s_opened = false;

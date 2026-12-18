@@ -42,6 +42,17 @@ std::atomic<int> s_exclusive[3];
 bool s_haveAbsolute;
 LONG s_absoluteX, s_absoluteY;
 
+// what the thread got, logged every few seconds while there is input
+constexpr ULONGLONG StatsPeriod = 5000;
+struct
+{
+    ULONGLONG start;
+    DWORD packets[3];
+    DWORD wakeups;
+    DWORD batches;
+    DWORD biggestBatch;
+} s_stats;
+
 USHORT UsageOf(RawKind kind)
 {
     return kind == RawKind::Mouse ? UsageMouse : UsageKeyboard;
@@ -222,6 +233,8 @@ void TranslateKeyboard(const RAWKEYBOARD& keyboard, std::vector<RawEvent>& event
 
 void Translate(const RAWINPUTHEADER& header, const BYTE* data, std::vector<RawEvent>& events)
 {
+    if (header.dwType == RIM_TYPEMOUSE || header.dwType == RIM_TYPEKEYBOARD)
+        s_stats.packets[header.dwType == RIM_TYPEMOUSE ? (int)RawKind::Mouse : (int)RawKind::Keyboard]++;
     if (header.dwType == RIM_TYPEMOUSE)
         TranslateMouse(*(const RAWMOUSE*)data, events);
     else if (header.dwType == RIM_TYPEKEYBOARD)
@@ -237,6 +250,8 @@ void Drain(std::vector<RawEvent>& events)
         UINT count = GetRawInputBuffer((RAWINPUT*)buffer, &size, sizeof(RAWINPUTHEADER));
         if (count == 0 || count == (UINT)-1)
             return;
+        s_stats.batches++;
+        s_stats.biggestBatch = count > s_stats.biggestBatch ? count : s_stats.biggestBatch;
         RAWINPUT* input = (RAWINPUT*)buffer;
         for (UINT i = 0; i < count; i++)
         {
@@ -273,6 +288,25 @@ void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, D
 {
     if (s_events)
         Deliver(*s_events, true);
+}
+
+void ReportStats()
+{
+    ULONGLONG now = GetTickCount64();
+    if (!s_stats.start)
+        s_stats.start = now;
+    ULONGLONG elapsed = now - s_stats.start;
+    if (elapsed < StatsPeriod)
+        return;
+    DWORD mouse = s_stats.packets[(int)RawKind::Mouse];
+    DWORD keyboard = s_stats.packets[(int)RawKind::Keyboard];
+    if (mouse || keyboard)
+        Log(LogLevel::Info,
+            "raw input: mouse %llu/s, keyboard %llu/s, %llu wakeups/s, %lu reads, up to %lu packets in one",
+            mouse * 1000ull / elapsed, keyboard * 1000ull / elapsed, s_stats.wakeups * 1000ull / elapsed,
+            s_stats.batches, s_stats.biggestBatch);
+    s_stats = {};
+    s_stats.start = now;
 }
 
 LRESULT CALLBACK KeyboardHook(int code, WPARAM wparam, LPARAM lparam)
@@ -352,9 +386,12 @@ DWORD WINAPI ThreadProc(void* ready)
     std::vector<RawEvent> events;
     events.reserve(1024);
     s_events = &events;
+    // with the log on it also wakes by itself, so the numbers come on time and not with the next input
+    DWORD wait = LogEnabled(LogLevel::Info) ? (DWORD)StatsPeriod : INFINITE;
     for (;;)
     {
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, INFINITE, QS_ALLINPUT);
+        if (MsgWaitForMultipleObjects(0, nullptr, FALSE, wait, QS_ALLINPUT) != WAIT_TIMEOUT)
+            s_stats.wakeups++;
         // clears the wake bit first, so input that comes during Drain wakes the next wait
         GetQueueStatus(QS_RAWINPUT);
         Drain(events);
@@ -362,6 +399,8 @@ DWORD WINAPI ThreadProc(void* ready)
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
             DispatchMessageW(&message);
         Deliver(events);
+        if (wait != INFINITE)
+            ReportStats();
     }
 }
 
