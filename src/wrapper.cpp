@@ -21,16 +21,21 @@ IUnknown* IdentityOf(IUnknown* any)
     return identity;
 }
 
+void TrackObject(LONG delta)
+{
+    s_live.fetch_add(delta);
+}
+
 Wrapper::Wrapper(IUnknown* identity) : m_identity(identity)
 {
     m_identity->AddRef();
-    s_live.fetch_add(1);
+    TrackObject(1);
 }
 
 Wrapper::~Wrapper()
 {
     m_identity->Release();
-    s_live.fetch_sub(1);
+    TrackObject(-1);
 }
 
 LONG Wrapper::LiveCount()

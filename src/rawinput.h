@@ -1,0 +1,46 @@
+// rawinput.h
+#pragma once
+
+#include "common.h"
+
+#include <vector>
+
+enum class RawKind : BYTE
+{
+    Mouse = 1,
+    Keyboard = 2,
+};
+
+struct RawEvent
+{
+    RawKind kind;
+    BYTE key;
+    bool down;
+    USHORT buttonsDown, buttonsUp;
+    LONG dx, dy, wheel;
+    DWORD sequence;
+};
+
+class RawSink
+{
+public:
+    // raw input thread, under RawInputLock
+    virtual void OnInput(const RawEvent* events, size_t count, HWND foreground, DWORD time) = 0;
+
+protected:
+    ~RawSink() = default;
+};
+
+// starts the thread if needed and makes sure the device class is registered to it
+bool RawInputEnable(RawKind kind);
+
+void RawInputLock();
+void RawInputUnlock();
+
+// the rest under RawInputLock
+void RawInputAttach(RawSink* sink);
+void RawInputDetach(RawSink* sink);
+USHORT RawMouseButtons();
+bool RawKeyDown(BYTE key);
+// while a listed window is in front, the windows keys are swallowed; one call to unblock for each block
+void RawInputBlockWinKey(HWND root, bool block);

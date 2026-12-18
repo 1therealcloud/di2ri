@@ -43,6 +43,9 @@ const RealDInput8* Real();
 
 IUnknown* IdentityOf(IUnknown* any);
 
+// every object handed out, for DllCanUnloadNow
+void TrackObject(LONG delta);
+
 // one wrapper per real object, keyed by its IUnknown, so COM identity holds
 class Wrapper
 {

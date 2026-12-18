@@ -1,5 +1,5 @@
 // directinput.cpp
-#include "common.h"
+#include "sysdevice.h"
 
 namespace
 {
@@ -45,7 +45,10 @@ BOOL CALLBACK BySemanticsThunkA(LPCDIDEVICEINSTANCEA instance, LPDIRECTINPUTDEVI
                                 DWORD remaining, LPVOID ref)
 {
     auto* context = (BySemanticsContext<LPDIENUMDEVICESBYSEMANTICSCBA>*)ref;
-    IDirectInputDevice8A* wrapped = WrapDeviceForCallbackA(device);
+    IDirectInputDevice8A* wrapped = nullptr;
+    if (!IsSysDevice(instance->guidInstance) ||
+        FAILED(CreateSysDevice(instance->guidInstance, IID_IDirectInputDevice8A, (void**)&wrapped)))
+        wrapped = WrapDeviceForCallbackA(device);
     BOOL result = context->callback(instance, wrapped ? wrapped : device, flags, remaining, context->ref);
     if (wrapped)
         wrapped->Release();
@@ -56,7 +59,10 @@ BOOL CALLBACK BySemanticsThunkW(LPCDIDEVICEINSTANCEW instance, LPDIRECTINPUTDEVI
                                 DWORD remaining, LPVOID ref)
 {
     auto* context = (BySemanticsContext<LPDIENUMDEVICESBYSEMANTICSCBW>*)ref;
-    IDirectInputDevice8W* wrapped = WrapDeviceForCallbackW(device);
+    IDirectInputDevice8W* wrapped = nullptr;
+    if (!IsSysDevice(instance->guidInstance) ||
+        FAILED(CreateSysDevice(instance->guidInstance, IID_IDirectInputDevice8W, (void**)&wrapped)))
+        wrapped = WrapDeviceForCallbackW(device);
     BOOL result = context->callback(instance, wrapped ? wrapped : device, flags, remaining, context->ref);
     if (wrapped)
         wrapped->Release();
@@ -198,7 +204,9 @@ private:
                              LPUNKNOWN outer)
     {
         HRESULT hr;
-        if (!device || outer)
+        if (device && !outer && IsSysDevice(guid) && SUCCEEDED(CreateSysDevice(guid, riid, (void**)device)))
+            hr = DI_OK;
+        else if (!device || outer)
             hr = real->CreateDevice(guid, device, outer);
         else
         {
