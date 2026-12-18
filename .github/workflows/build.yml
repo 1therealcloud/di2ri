@@ -1,0 +1,44 @@
+# build.yml
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: build
+        run: |
+          msbuild dinput8.sln -m -nologo -p:Configuration=Release -p:Platform=x86 -p:Symbols=false
+          msbuild dinput8.sln -m -nologo -p:Configuration=Release -p:Platform=x64 -p:Symbols=false
+
+      - name: pack
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pack/Win32, pack/Win64 | Out-Null
+          Copy-Item bin/Win32/Release/dinput8.dll pack/Win32/
+          Copy-Item bin/x64/Release/dinput8.dll pack/Win64/
+          Compress-Archive -Path pack/* -DestinationPath di2ri.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: di2ri
+          path: pack/
+
+      - name: release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" di2ri.zip --title "${{ github.ref_name }}" --generate-notes
