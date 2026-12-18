@@ -43,3 +43,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "${{ github.ref_name }}" di2ri.zip --title "${{ github.ref_name }}" --generate-notes
+
+      - name: nightly
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete nightly --yes --cleanup-tag
+          gh release create nightly di2ri.zip --prerelease --title nightly --target "${{ github.sha }}" --notes "Build of ${{ github.sha }}"
