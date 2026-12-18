@@ -35,10 +35,10 @@ DWORD s_sequence;
 std::vector<RawEvent>* s_events;
 std::bitset<256> s_threadKeys;
 HHOOK s_hook;
-// absolute devices (rdp, vm tablets) send positions, turned into deltas here
 // devices held exclusively, by kind
 std::atomic<int> s_exclusive[3];
 
+// absolute devices (rdp, vm tablets) send positions, turned into deltas here
 bool s_haveAbsolute;
 LONG s_absoluteX, s_absoluteY;
 
@@ -96,12 +96,13 @@ void ReadButtons()
     ReleaseSRWLockExclusive(&s_lock);
 }
 
-// what the system dinput registers: an exclusive device takes the legacy messages away from the whole process
+// an exclusive device takes the legacy messages away from the whole process, as in the system dinput; the sink
+// stays since the message-only window is never the foreground one
 DWORD FlagsOf(RawKind kind)
 {
     if (!s_exclusive[(int)kind])
         return RIDEV_INPUTSINK;
-    return RIDEV_NOLEGACY | (kind == RawKind::Mouse ? RIDEV_CAPTUREMOUSE : RIDEV_NOHOTKEYS);
+    return RIDEV_INPUTSINK | RIDEV_NOLEGACY | (kind == RawKind::Mouse ? RIDEV_CAPTUREMOUSE : RIDEV_NOHOTKEYS);
 }
 
 bool Register(RawKind kind)

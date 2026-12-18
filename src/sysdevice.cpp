@@ -703,6 +703,9 @@ private:
     // first since the window won't see them come up
     void HideCursor()
     {
+        // still hidden by another thread, which shows it again
+        if (m_cursorThread)
+            return;
         GetCursorPos(&m_cursorWas);
         RECT rect;
         if (GetWindowRect(m_window, &rect))
