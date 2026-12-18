@@ -57,8 +57,9 @@ void MouseEmulation::SetDataFormat(LPCDIDATAFORMAT format, IDirectInputDevice8A*
             axis[1] = offset;
         else if (IsEqualGUID(info.guidType, GUID_ZAxis))
             axis[2] = offset;
-        else if ((info.dwType & DIDFT_BUTTON) && DIDFT_GETINSTANCE(info.dwType) < Buttons)
-            button[DIDFT_GETINSTANCE(info.dwType)] = offset;
+        // the axes are instances 0-2, so button n is instance 3 + n
+        else if ((info.dwType & DIDFT_BUTTON) && (DWORD)DIDFT_GETINSTANCE(info.dwType) - Axes < (DWORD)Buttons)
+            button[DIDFT_GETINSTANCE(info.dwType) - Axes] = offset;
     }
 
     Locked lock;
