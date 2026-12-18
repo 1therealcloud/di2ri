@@ -3,9 +3,11 @@
 
 #include "rawinput.h"
 
+#include <array>
 #include <climits>
 #include <lmcons.h>
 #include <cstdio>
+#include <cwctype>
 #include <vector>
 
 namespace
@@ -67,7 +69,7 @@ const struct
     {0xED, L"Media"},
 };
 
-// what the key types in the current layout, else its name
+// the character of the key, else its name
 void KeyName(BYTE key, wchar_t* name, int size)
 {
     for (const auto& media : MediaKeys)
@@ -78,22 +80,19 @@ void KeyName(BYTE key, wchar_t* name, int size)
             return;
         }
     }
-    if (!(key & 0x80))
+    if (key <= 0x53)
     {
-        HKL layout = GetKeyboardLayout(0);
+        // the layout of the active window's thread, as the system dinput; flag 0 keeps its dead key behavior too
+        HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetActiveWindow(), nullptr));
         UINT vk = MapVirtualKeyExW(key, MAPVK_VSC_TO_VK_EX, layout);
         BYTE state[256] = {};
-        wchar_t typed[8];
-        // flag 4: leaves the dead key state of the thread alone
-        int length = vk ? ToUnicodeEx(vk, key, state, typed, 8, 4, layout) : 0;
-        if (length == -1 || length == 1)
+        wchar_t typed[MAX_PATH];
+        if (ToUnicodeEx(vk, key, state, typed, MAX_PATH, 0, layout) == 1 &&
+            (iswctype(typed[0], _UPPER | _LOWER | _ALPHA) || iswctype(typed[0], _PUNCT)))
         {
-            if (typed[0] > L' ')
-            {
-                name[0] = typed[0];
-                name[1] = 0;
-                return;
-            }
+            name[0] = towupper(typed[0]);
+            name[1] = 0;
+            return;
         }
     }
     // num lock is the extended 0x45 for GetKeyNameText, pause the plain one
@@ -141,6 +140,57 @@ struct Types<wchar_t>
     using ActionFormat = DIACTIONFORMATW;
     using Action = DIACTIONW;
 };
+
+// crc32 as the system dinput has it: the table starts with the polynomial, not 0, and every field is walked from
+// its last byte back
+class ActionCrc
+{
+public:
+    explicit ActionCrc(DWORD seed) : m_crc(seed)
+    {
+    }
+
+    // first..last, last byte included
+    void Add(const void* first, const void* last)
+    {
+        static const auto table = [] {
+            std::array<DWORD, 256> t{};
+            for (DWORD i = 0; i < 256; i++)
+            {
+                DWORD c = i;
+                for (int bit = 0; bit < 8; bit++)
+                    c = c & 1 ? (c >> 1) ^ 0xEDB88320 : c >> 1;
+                t[i] = c;
+            }
+            t[0] = 0x04C11DB7;
+            return t;
+        }();
+        for (const BYTE* p = (const BYTE*)last; p >= (const BYTE*)first; p--)
+            m_crc = (m_crc >> 8) ^ table[(*p ^ m_crc) & 0xFF];
+    }
+
+    DWORD Value() const
+    {
+        return m_crc;
+    }
+
+private:
+    DWORD m_crc;
+};
+
+template <class Format>
+DWORD FormatCrc(const Format* format, REFGUID device)
+{
+    ActionCrc crc(format->dwNumActions);
+    crc.Add(&format->guidActionMap, &format->dwBufferSize);
+    for (DWORD i = 0; i < format->dwNumActions; i++)
+    {
+        const auto& action = format->rgoAction[i];
+        if (IsEqualGUID(action.guidInstance, device) && (action.dwHow & 0x3F) && !(action.dwFlags & DIA_APPNOMAP))
+            crc.Add(&action.guidInstance, &action.dwHow);
+    }
+    return crc.Value();
+}
 
 class Locked
 {
@@ -309,11 +359,11 @@ public:
             {
                 m_acquired = false;
                 m_lost = false;
-                UnblockWinKey();
+                LetGo();
                 hr = DI_OK;
             }
+            ShowCursorAgain();
         }
-        Unclip();
         return LogCall(Changed(m_lastUnacquire, hr), hr, "%s(%p)::Unacquire", m_name, this);
     }
 
@@ -525,13 +575,13 @@ public:
         wchar_t wide[UNLEN + 1] = {};
         if (user)
             MultiByteToWideChar(CP_ACP, 0, user, -1, wide, UNLEN + 1);
-        return LogCall(LogLevel::Info, SetActionMapImpl<char>(format, user ? wide : nullptr), "%s(%p)::SetActionMapA(0x%lX)", m_name, this,
+        return LogCall(LogLevel::Info, SetActionMapImpl<char>(format, user ? wide : nullptr, flags), "%s(%p)::SetActionMapA(0x%lX)", m_name, this,
                        flags);
     }
 
     STDMETHODIMP SetActionMap(LPDIACTIONFORMATW format, LPCWSTR user, DWORD flags) override
     {
-        return LogCall(LogLevel::Info, SetActionMapImpl<wchar_t>(format, user), "%s(%p)::SetActionMapW(0x%lX)", m_name,
+        return LogCall(LogLevel::Info, SetActionMapImpl<wchar_t>(format, user, flags), "%s(%p)::SetActionMapW(0x%lX)", m_name,
                        this, flags);
     }
 
@@ -588,9 +638,9 @@ private:
             if (m_attached)
                 RawInputDetach(this);
             m_acquired = false;
-            UnblockWinKey();
+            LetGo();
+            ShowCursorAgain();
         }
-        Unclip();
         if (m_event)
             CloseHandle(m_event);
         if (m_realA)
@@ -623,39 +673,70 @@ private:
     {
         if (m_acquired && (m_flags & DISCL_FOREGROUND) && !IsForeground(GetForegroundWindow()))
             Lose();
+        ShowCursorAgain();
     }
 
     void Lose()
     {
         m_acquired = false;
         m_lost = true;
-        UnblockWinKey();
-        Unclip();
+        LetGo();
+        ShowCursorAgain();
     }
 
-    void UnblockWinKey()
+    // what an exclusive or nowinkey acquire took, the cursor aside
+    void LetGo()
     {
         if (m_blockingWinKey)
         {
             RawInputBlockWinKey(m_root, false);
             m_blockingWinKey = false;
         }
+        if (m_holding)
+        {
+            RawInputExclusive(m_keyboard ? RawKind::Keyboard : RawKind::Mouse, false);
+            m_holding = false;
+        }
     }
 
-    void Clip()
+    // as the system dinput: the cursor goes to the middle of the window and hides, the buttons held are let go
+    // first since the window won't see them come up
+    void HideCursor()
     {
+        GetCursorPos(&m_cursorWas);
         RECT rect;
-        if (!m_window || !GetClientRect(m_window, &rect))
-            return;
-        MapWindowPoints(m_window, nullptr, (POINT*)&rect, 2);
-        if (ClipCursor(&rect))
-            m_clipped = true;
+        if (GetWindowRect(m_window, &rect))
+            SetCursorPos((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        ShowCursor(FALSE);
+        ShowCursor(FALSE);
+        m_cursorThread = GetCurrentThreadId();
+        INPUT ups[3] = {};
+        UINT count = 0;
+        const int keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+        const DWORD flags[] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
+        for (int i = 0; i < 3; i++)
+        {
+            if (GetAsyncKeyState(keys[i]) < 0)
+            {
+                ups[count].type = INPUT_MOUSE;
+                ups[count].mi.dwFlags = flags[i];
+                count++;
+            }
+        }
+        if (count)
+            SendInput(count, ups, sizeof(INPUT));
     }
 
-    void Unclip()
+    // the display count is the hiding thread's own, so it waits for that thread to come by
+    void ShowCursorAgain()
     {
-        if (m_clipped.exchange(false))
-            ClipCursor(nullptr);
+        if (!m_cursorThread || m_acquired || GetCurrentThreadId() != m_cursorThread)
+            return;
+        m_cursorThread = 0;
+        ShowCursor(TRUE);
+        ShowCursor(TRUE);
+        if (MonitorFromPoint(m_cursorWas, MONITOR_DEFAULTTONULL))
+            SetCursorPos(m_cursorWas.x, m_cursorWas.y);
     }
 
     void Axis(int index, LONG move, DWORD time, DWORD sequence)
@@ -828,6 +909,7 @@ private:
     {
         {
             Locked lock;
+            ShowCursorAgain();
             if (!m_size)
                 return DIERR_INVALIDPARAM;
             if (m_acquired)
@@ -842,6 +924,8 @@ private:
         Locked lock;
         if (m_acquired)
             return DI_NOEFFECT;
+        if ((m_flags & DISCL_EXCLUSIVE) && RawInputHeld(m_keyboard ? RawKind::Keyboard : RawKind::Mouse))
+            return DIERR_OTHERAPPHASPRIO;
         if (!m_attached)
         {
             RawInputAttach(this);
@@ -868,8 +952,13 @@ private:
             RawInputBlockWinKey(m_root, true);
             m_blockingWinKey = true;
         }
-        if (!m_keyboard && (m_flags & DISCL_EXCLUSIVE) && (m_flags & DISCL_FOREGROUND))
-            Clip();
+        if (m_flags & DISCL_EXCLUSIVE)
+        {
+            RawInputExclusive(m_keyboard ? RawKind::Keyboard : RawKind::Mouse, true);
+            m_holding = true;
+            if (!m_keyboard)
+                HideCursor();
+        }
         return DI_OK;
     }
 
@@ -1269,7 +1358,7 @@ private:
         if (!format)
             return E_POINTER;
         if (format->dwSize != sizeof(*format) || format->dwActionSize != sizeof(typename Types<Char>::Action) ||
-            (format->dwNumActions && !format->rgoAction))
+            !format->dwNumActions || !format->rgoAction)
             return DIERR_INVALIDPARAM;
         bool mapped = false;
         for (DWORD i = 0; i < format->dwNumActions; i++)
@@ -1285,9 +1374,10 @@ private:
             }
             if (ours && action.dwHow != DIAH_UNMAPPED)
             {
+                // with preserve only what this call maps counts
                 if (ObjectById(action.dwObjID) < 0)
                     action.dwHow = DIAH_ERROR;
-                else
+                else if (!(flags & DIDBAM_PRESERVE))
                     mapped = true;
                 continue;
             }
@@ -1301,17 +1391,34 @@ private:
             action.dwHow = DIAH_DEFAULT;
             mapped = true;
         }
+        format->dwCRC = FormatCrc(format, m_guid);
         return mapped ? DI_OK : DI_NOEFFECT;
     }
 
     template <class Char>
-    HRESULT SetActionMapImpl(typename Types<Char>::ActionFormat* format, const wchar_t* user)
+    HRESULT SetActionMapImpl(typename Types<Char>::ActionFormat* format, const wchar_t* user, DWORD flags)
     {
         if (!format)
             return E_POINTER;
         if (format->dwSize != sizeof(*format) || format->dwActionSize != sizeof(typename Types<Char>::Action) ||
-            (format->dwNumActions && !format->rgoAction))
+            !format->dwNumActions || !format->rgoAction || (flags & ~3u) || flags == 3)
             return DIERR_INVALIDPARAM;
+        // only forgets the user, the map isn't applied
+        if (flags & DIDSAM_NOUSER)
+        {
+            Locked lock;
+            m_user[0] = 0;
+            return DI_OK;
+        }
+        wchar_t name[UNLEN + 1] = {};
+        DWORD length = UNLEN + 1;
+        if (user)
+            wcscpy_s(name, user);
+        else if (!GetUserNameW(name, &length))
+            name[0] = 0;
+        DWORD crc = FormatCrc(format, m_guid);
+        bool save = (flags & DIDSAM_FORCESAVE) || crc != format->dwCRC || _wcsicmp(name, m_user) != 0;
+
         std::vector<DIOBJECTDATAFORMAT> objects;
         std::vector<UINT_PTR> appData;
         for (DWORD i = 0; i < format->dwNumActions; i++)
@@ -1323,8 +1430,8 @@ private:
             objects.push_back({nullptr, i * 4, action.dwObjID & ~Optional, 0});
             appData.push_back(action.uAppData);
         }
-        DWORD flags = m_keyboard ? DIDF_ABSAXIS : DIDF_RELAXIS;
-        DIDATAFORMAT data{sizeof(DIDATAFORMAT), sizeof(DIOBJECTDATAFORMAT), flags, format->dwDataSize,
+        DWORD axes = m_keyboard ? DIDF_ABSAXIS : DIDF_RELAXIS;
+        DIDATAFORMAT data{sizeof(DIDATAFORMAT), sizeof(DIOBJECTDATAFORMAT), axes, format->dwDataSize,
                           (DWORD)objects.size(), objects.data()};
         HRESULT hr = SetDataFormatImpl(&data);
         if (FAILED(hr))
@@ -1341,13 +1448,11 @@ private:
         m_count = 0;
         m_overflow = false;
         m_ffGain = DI_FFNOMINALMAX;
-        DWORD length = UNLEN + 1;
-        if (user)
-            wcscpy_s(m_user, user);
-        else if (!GetUserNameW(m_user, &length))
-            m_user[0] = 0;
-        // the system dinput never saves the map and says so
-        return DI_SETTINGSNOTSAVED;
+        wcscpy_s(m_user, name);
+        // a changed map would be saved for the user; we keep nothing, as the system dinput when it can't write
+        if (save)
+            return DI_SETTINGSNOTSAVED;
+        return objects.empty() ? DI_NOEFFECT : DI_OK;
     }
 
     IDirectInputDevice8W* RealW()
@@ -1402,7 +1507,9 @@ private:
     bool m_acquired = false;
     bool m_lost = false;
     bool m_blockingWinKey = false;
-    std::atomic<bool> m_clipped{false};
+    bool m_holding = false;
+    DWORD m_cursorThread = 0;
+    POINT m_cursorWas{};
 
     DWORD m_bufferSize = 0;
     DWORD m_ffGain = DI_FFNOMINALMAX;

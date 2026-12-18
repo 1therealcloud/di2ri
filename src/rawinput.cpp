@@ -2,6 +2,7 @@
 #include "rawinput.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 
 namespace
@@ -35,6 +36,9 @@ std::vector<RawEvent>* s_events;
 std::bitset<256> s_threadKeys;
 HHOOK s_hook;
 // absolute devices (rdp, vm tablets) send positions, turned into deltas here
+// devices held exclusively, by kind
+std::atomic<int> s_exclusive[3];
+
 bool s_haveAbsolute;
 LONG s_absoluteX, s_absoluteY;
 
@@ -92,23 +96,40 @@ void ReadButtons()
     ReleaseSRWLockExclusive(&s_lock);
 }
 
+// what the system dinput registers: an exclusive device takes the legacy messages away from the whole process
+DWORD FlagsOf(RawKind kind)
+{
+    if (!s_exclusive[(int)kind])
+        return RIDEV_INPUTSINK;
+    return RIDEV_NOLEGACY | (kind == RawKind::Mouse ? RIDEV_CAPTUREMOUSE : RIDEV_NOHOTKEYS);
+}
+
 bool Register(RawKind kind)
 {
     USHORT usage = UsageOf(kind);
+    DWORD flags = FlagsOf(kind);
     const char* name = kind == RawKind::Mouse ? "mouse" : "keyboard";
     RAWINPUTDEVICE existing;
+    bool ours = false;
     if (FindRegistration(usage, &existing))
     {
-        if (existing.hwndTarget == s_window)
+        ours = existing.hwndTarget == s_window;
+        if (ours && existing.dwFlags == flags)
             return true;
-        Log(LogLevel::Info, "raw input: taking over the %s from window %p, flags 0x%lX", name, existing.hwndTarget,
-            existing.dwFlags);
+        if (!ours)
+            Log(LogLevel::Info, "raw input: taking over the %s from window %p, flags 0x%lX", name,
+                existing.hwndTarget, existing.dwFlags);
     }
-    RAWINPUTDEVICE device{UsagePageGeneric, usage, RIDEV_INPUTSINK, s_window};
+    RAWINPUTDEVICE device{UsagePageGeneric, usage, flags, s_window};
     if (!RegisterRawInputDevices(&device, 1, sizeof(device)))
     {
-        Log(LogLevel::Info, "raw input: %s not registered, error %lu", name, GetLastError());
+        Log(LogLevel::Info, "raw input: %s not registered with 0x%lX, error %lu", name, flags, GetLastError());
         return false;
+    }
+    if (ours)
+    {
+        Log(LogLevel::Info, "raw input: %s flags 0x%lX", name, flags);
+        return true;
     }
     if (kind == RawKind::Mouse)
         ReadButtons();
@@ -225,9 +246,9 @@ void Drain(std::vector<RawEvent>& events)
     }
 }
 
-void Deliver(std::vector<RawEvent>& events)
+void Deliver(std::vector<RawEvent>& events, bool always = false)
 {
-    if (events.empty())
+    if (events.empty() && !always)
         return;
     HWND foreground = GetForegroundWindow();
     DWORD time = GetTickCount();
@@ -244,6 +265,13 @@ void Deliver(std::vector<RawEvent>& events)
         sink->OnInput(events.data(), events.size(), foreground, time);
     ReleaseSRWLockExclusive(&s_lock);
     events.clear();
+}
+
+// foreground devices let go as soon as the window goes to the back, not on the next input
+void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
+{
+    if (s_events)
+        Deliver(*s_events, true);
 }
 
 LRESULT CALLBACK KeyboardHook(int code, WPARAM wparam, LPARAM lparam)
@@ -318,6 +346,8 @@ DWORD WINAPI ThreadProc(void* ready)
         return 0;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundChanged, 0, 0,
+                    WINEVENT_OUTOFCONTEXT);
     std::vector<RawEvent> events;
     events.reserve(1024);
     s_events = &events;
@@ -381,7 +411,7 @@ bool RawInputEnable(RawKind kind)
     if (!s_running)
         return false;
     RAWINPUTDEVICE found;
-    if (FindRegistration(UsageOf(kind), &found) && found.hwndTarget == s_window)
+    if (FindRegistration(UsageOf(kind), &found) && found.hwndTarget == s_window && found.dwFlags == FlagsOf(kind))
         return true;
     return SendMessageW(s_window, WM_REGISTER, (WPARAM)kind, 0) != 0;
 }
@@ -414,6 +444,18 @@ USHORT RawMouseButtons()
 bool RawKeyDown(BYTE key)
 {
     return s_keys.test(key);
+}
+
+bool RawInputHeld(RawKind kind)
+{
+    return s_exclusive[(int)kind] != 0;
+}
+
+void RawInputExclusive(RawKind kind, bool exclusive)
+{
+    int count = s_exclusive[(int)kind] += exclusive ? 1 : -1;
+    if (count == (exclusive ? 1 : 0))
+        PostMessageW(s_window, WM_REGISTER, (WPARAM)kind, 0);
 }
 
 void RawInputBlockWinKey(HWND root, bool block)
