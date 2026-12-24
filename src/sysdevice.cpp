@@ -581,7 +581,7 @@ public:
     {
         wchar_t wide[UNLEN + 1] = {};
         if (user)
-            MultiByteToWideChar(CP_ACP, 0, user, -1, wide, UNLEN + 1);
+            MultiByteToWideChar(CP_ACP, 0, user, (int)strnlen(user, UNLEN), wide, UNLEN);
         return LogCall(LogLevel::Info, SetActionMapImpl<char>(format, user ? wide : nullptr, flags), "%s(%p)::SetActionMapA(0x%lX)", m_name, this,
                        flags);
     }
@@ -630,10 +630,13 @@ public:
             for (int axis = 0; axis < MouseAxes; axis++)
                 if (moves[axis])
                     Axis(m_index[axis], moves[axis], time, event.sequence);
-            USHORT changed = event.buttonsDown | event.buttonsUp;
             for (int button = 0; button < MouseButtons; button++)
-                if ((changed >> button) & 1)
-                    Button(m_index[MouseAxes + button], (event.buttonsDown >> button) & 1, time, event.sequence);
+            {
+                if ((event.buttonsDown >> button) & 1)
+                    Button(m_index[MouseAxes + button], true, time, event.sequence);
+                if ((event.buttonsUp >> button) & 1)
+                    Button(m_index[MouseAxes + button], false, time, event.sequence);
+            }
         }
         if (any && m_event)
             SetEvent(m_event);
@@ -1117,7 +1120,7 @@ private:
                 return DIERR_INVALIDPARAM;
             }
             DWORD bytes = IsAxis(match) ? 4 : 1;
-            if (wanted.dwOfs + bytes > format->dwDataSize || (bytes == 4 && (wanted.dwOfs & 3)))
+            if (format->dwDataSize < bytes || wanted.dwOfs > format->dwDataSize - bytes || (bytes == 4 && (wanted.dwOfs & 3)))
             {
                 offsets.assign(offsets.size(), Unmapped);
                 return DIERR_INVALIDPARAM;
@@ -1452,7 +1455,7 @@ private:
         wchar_t name[UNLEN + 1] = {};
         DWORD length = UNLEN + 1;
         if (user)
-            wcscpy_s(name, user);
+            wcsncpy_s(name, user, _TRUNCATE);
         else if (!GetUserNameW(name, &length))
             name[0] = 0;
         DWORD crc = FormatCrc(format, m_guid);

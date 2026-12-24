@@ -41,6 +41,12 @@ DWORD s_sequence;
 std::vector<RawEvent>* s_events;
 std::bitset<256> s_threadKeys;
 HHOOK s_hook;
+enum class WinKey : BYTE
+{
+    Up,
+    Passed,
+    Swallowed,
+} s_winKeys[2];
 // devices held exclusively, by kind
 std::atomic<int> s_exclusive[3];
 
@@ -84,33 +90,69 @@ bool FindRegistration(USHORT usage, RAWINPUTDEVICE* found)
     return false;
 }
 
-// the keys of the scan code table that GetAsyncKeyState can see, raw input only reports changes
-void ReadKeys()
+// what GetAsyncKeyState says about the keys; one it can't tell is in neither set
+void ReadKeys(std::bitset<256>& down, std::bitset<256>& up)
 {
-    std::bitset<256> keys;
+    const BYTE digits[] = {VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, 0,          VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6,
+                           0,          VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD0, VK_DECIMAL};
+    // the virtual keys are those of the layout in front
+    HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+    UINT virtualKeys[256] = {};
+    int keysOf[256] = {};
     for (int key = 1; key < 256; key++)
     {
-        UINT vk = key == DIK_PAUSE ? VK_PAUSE : MapVirtualKeyW((key & 0x7F) | (key & 0x80 ? 0xE000 : 0), MAPVK_VSC_TO_VK_EX);
-        if (vk && (GetAsyncKeyState(vk) & 0x8000))
-            keys.set(key);
+        UINT vk = key == DIK_PAUSE ? VK_PAUSE
+                                   : MapVirtualKeyExW((key & 0x7F) | (key & 0x80 ? 0xE000 : 0), MAPVK_VSC_TO_VK_EX, layout);
+        virtualKeys[key] = vk & 0xFF;
+        keysOf[vk & 0xFF]++;
     }
-    s_threadKeys = keys;
-    AcquireSRWLockExclusive(&s_lock);
-    s_keys = keys;
-    ReleaseSRWLockExclusive(&s_lock);
+    for (int key = 1; key < 256; key++)
+    {
+        UINT vk = virtualKeys[key];
+        if (!vk)
+            continue;
+        BYTE digit = key >= DIK_NUMPAD7 && key <= DIK_DECIMAL ? digits[key - DIK_NUMPAD7] : 0;
+        bool digitDown = digit && (GetAsyncKeyState(digit) & 0x8000);
+        bool vkDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        // both enters are one virtual key, and so are the arrows and the numpad without num lock
+        if (digitDown || (vkDown && keysOf[vk] == 1))
+            down.set(key);
+        else if (!vkDown)
+            up.set(key);
+    }
+}
+
+// raw input only reports changes, and none that happen on the secure desktop or in front of an elevated window: lets
+// go of what isn't held any more, with presses also takes what is
+void SyncKeys(std::vector<RawEvent>& events, bool presses)
+{
+    std::bitset<256> down, up;
+    ReadKeys(down, up);
+    for (int key = 1; key < 256; key++)
+    {
+        bool held = s_threadKeys.test(key);
+        if (held ? !up.test(key) : !presses || !down.test(key))
+            continue;
+        s_threadKeys.set(key, !held);
+        events.push_back({RawKind::Keyboard, (BYTE)key, !held});
+    }
 }
 
 // GetAsyncKeyState reads the physical buttons, as raw input does
-void ReadButtons()
+void SyncButtons(std::vector<RawEvent>& events, bool presses)
 {
     const int keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
     USHORT buttons = 0;
     for (int i = 0; i < 5; i++)
         if (GetAsyncKeyState(keys[i]) & 0x8000)
             buttons |= 1 << i;
-    AcquireSRWLockExclusive(&s_lock);
-    s_buttons = buttons;
-    ReleaseSRWLockExclusive(&s_lock);
+    // only this thread writes s_buttons
+    RawEvent event{RawKind::Mouse};
+    event.buttonsUp = s_buttons & ~buttons;
+    if (presses)
+        event.buttonsDown = buttons & ~s_buttons;
+    if (event.buttonsUp || event.buttonsDown)
+        events.push_back(event);
 }
 
 // an exclusive device takes the legacy messages away from the whole process, as in the system dinput; the sink
@@ -120,41 +162,6 @@ DWORD FlagsOf(RawKind kind)
     if (!s_exclusive[(int)kind])
         return RIDEV_INPUTSINK;
     return RIDEV_INPUTSINK | RIDEV_NOLEGACY | (kind == RawKind::Mouse ? RIDEV_CAPTUREMOUSE : RIDEV_NOHOTKEYS);
-}
-
-bool Register(RawKind kind)
-{
-    USHORT usage = UsageOf(kind);
-    DWORD flags = FlagsOf(kind);
-    const char* name = kind == RawKind::Mouse ? "mouse" : "keyboard";
-    RAWINPUTDEVICE existing;
-    bool ours = false;
-    if (FindRegistration(usage, &existing))
-    {
-        ours = existing.hwndTarget == s_window;
-        if (ours && existing.dwFlags == flags)
-            return true;
-        if (!ours)
-            Log(LogLevel::Info, "raw input: taking over the %s from window %p, flags 0x%lX", name,
-                existing.hwndTarget, existing.dwFlags);
-    }
-    RAWINPUTDEVICE device{UsagePageGeneric, usage, flags, s_window};
-    if (!RegisterRawInputDevices(&device, 1, sizeof(device)))
-    {
-        Log(LogLevel::Info, "raw input: %s not registered with 0x%lX, error %lu", name, flags, GetLastError());
-        return false;
-    }
-    if (ours)
-    {
-        Log(LogLevel::Info, "raw input: %s flags 0x%lX", name, flags);
-        return true;
-    }
-    if (kind == RawKind::Mouse)
-        ReadButtons();
-    else
-        ReadKeys();
-    Log(LogLevel::Info, "raw input: %s registered", name);
-    return true;
 }
 
 void TranslateMouse(const RAWMOUSE& mouse, std::vector<RawEvent>& events)
@@ -178,7 +185,9 @@ void TranslateMouse(const RAWMOUSE& mouse, std::vector<RawEvent>& events)
     {
         event.dx = mouse.lLastX;
         event.dy = mouse.lLastY;
-        s_haveAbsolute = false;
+        // a click can come without the flag
+        if (event.dx || event.dy)
+            s_haveAbsolute = false;
     }
 
     USHORT flags = mouse.usButtonFlags;
@@ -289,11 +298,64 @@ void Deliver(std::vector<RawEvent>& events, bool always = false)
     events.clear();
 }
 
-// foreground devices let go as soon as the window goes to the back, not on the next input
+void Resync(RawKind kind, bool presses)
+{
+    // with the legacy messages off GetAsyncKeyState isn't to be trusted
+    if (!s_events || (!presses && s_exclusive[(int)kind]))
+        return;
+    // what is already in the queue goes first
+    Drain(*s_events);
+    if (kind == RawKind::Mouse)
+        SyncButtons(*s_events, presses);
+    else
+        SyncKeys(*s_events, presses);
+    Deliver(*s_events);
+}
+
+// foreground devices let go as soon as the window goes to the back, not on the next input. the desktop switches for
+// ctrl+alt+del, the lock screen and uac
 void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
 {
-    if (s_events)
-        Deliver(*s_events, true);
+    if (!s_events)
+        return;
+    Deliver(*s_events, true);
+    Resync(RawKind::Keyboard, false);
+    Resync(RawKind::Mouse, false);
+}
+
+bool Register(RawKind kind)
+{
+    USHORT usage = UsageOf(kind);
+    DWORD flags = FlagsOf(kind);
+    const char* name = kind == RawKind::Mouse ? "mouse" : "keyboard";
+    RAWINPUTDEVICE existing;
+    bool ours = false;
+    if (FindRegistration(usage, &existing))
+    {
+        ours = existing.hwndTarget == s_window;
+        if (ours && existing.dwFlags == flags)
+        {
+            Resync(kind, false);
+            return true;
+        }
+        if (!ours)
+            Log(LogLevel::Info, "raw input: taking over the %s from window %p, flags 0x%lX", name,
+                existing.hwndTarget, existing.dwFlags);
+    }
+    RAWINPUTDEVICE device{UsagePageGeneric, usage, flags, s_window};
+    if (!RegisterRawInputDevices(&device, 1, sizeof(device)))
+    {
+        Log(LogLevel::Info, "raw input: %s not registered with 0x%lX, error %lu", name, flags, GetLastError());
+        return false;
+    }
+    if (ours)
+    {
+        Log(LogLevel::Info, "raw input: %s flags 0x%lX", name, flags);
+        return true;
+    }
+    Resync(kind, true);
+    Log(LogLevel::Info, "raw input: %s registered", name);
+    return true;
 }
 
 void ReportStats()
@@ -320,10 +382,22 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wparam, LPARAM lparam)
     auto* key = (const KBDLLHOOKSTRUCT*)lparam;
     if (code == HC_ACTION && (key->vkCode == VK_LWIN || key->vkCode == VK_RWIN))
     {
+        WinKey& state = s_winKeys[key->vkCode == VK_RWIN];
+        if (key->flags & LLKHF_UP)
+        {
+            // windows gets the release of what it saw pressed, else the key stays down for it
+            bool swallowed = state == WinKey::Swallowed;
+            state = WinKey::Up;
+            return swallowed ? 1 : CallNextHookEx(nullptr, code, wparam, lparam);
+        }
+        // the state here is from before this press, so it is up when the release was missed
+        if (state == WinKey::Passed && (GetAsyncKeyState(key->vkCode) & 0x8000))
+            return CallNextHookEx(nullptr, code, wparam, lparam);
         HWND root = GetAncestor(GetForegroundWindow(), GA_ROOT);
         AcquireSRWLockShared(&s_lock);
         bool block = root && std::find(s_noWinKey->begin(), s_noWinKey->end(), root) != s_noWinKey->end();
         ReleaseSRWLockShared(&s_lock);
+        state = block ? WinKey::Swallowed : WinKey::Passed;
         if (block)
             return 1;
     }
@@ -337,6 +411,8 @@ void UpdateHook()
     ReleaseSRWLockShared(&s_lock);
     if (wanted && !s_hook)
     {
+        s_winKeys[0] = GetAsyncKeyState(VK_LWIN) & 0x8000 ? WinKey::Passed : WinKey::Up;
+        s_winKeys[1] = GetAsyncKeyState(VK_RWIN) & 0x8000 ? WinKey::Passed : WinKey::Up;
         s_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, g_self, 0);
         if (!s_hook)
             Log(LogLevel::Info, "raw input: windows key hook failed, error %lu", GetLastError());
@@ -388,6 +464,8 @@ DWORD WINAPI ThreadProc(void* ready)
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundChanged, 0, 0,
+                    WINEVENT_OUTOFCONTEXT);
+    SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, ForegroundChanged, 0, 0,
                     WINEVENT_OUTOFCONTEXT);
     std::vector<RawEvent> events;
     events.reserve(1024);
@@ -456,9 +534,6 @@ bool RawInputEnable(RawKind kind)
     InitOnceExecuteOnce(&s_once, StartOnce, nullptr, nullptr);
     if (!s_running)
         return false;
-    RAWINPUTDEVICE found;
-    if (FindRegistration(UsageOf(kind), &found) && found.hwndTarget == s_window && found.dwFlags == FlagsOf(kind))
-        return true;
     return SendMessageW(s_window, WM_REGISTER, (WPARAM)kind, 0) != 0;
 }
 

@@ -37,7 +37,7 @@ protected:
     ~RawSink() = default;
 };
 
-// starts the thread if needed and makes sure the device class is registered to it
+// starts the thread if needed, makes sure the device class is registered to it and that nothing released is still held
 bool RawInputEnable(RawKind kind);
 
 void RawInputLock();
