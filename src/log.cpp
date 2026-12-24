@@ -194,6 +194,7 @@ const char* PropName(REFGUID prop)
         "DIPROP_PRODUCTNAME",
         "DIPROP_JOYSTICKID",
         "DIPROP_GETPORTDISPLAYNAME",
+        nullptr,
         "DIPROP_PHYSICALRANGE",
         "DIPROP_LOGICALRANGE",
         "DIPROP_KEYNAME",
